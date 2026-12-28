@@ -741,6 +741,19 @@ EXCHANGE_TPSL_ENABLED = os.environ.get("EXCHANGE_TPSL_ENABLED", "false").lower()
 EXCHANGE_TPSL_MAX_TRIES = int(os.environ.get("EXCHANGE_TPSL_MAX_TRIES", "3"))
 
 
+# ── SIGNAL REVERSAL (experiment, 2026-12-28) ────────────────────────────────
+# REVERSE_SIGNALS=true → every incoming ENTRY / REVERSE signal is taken on the
+# opposite side: Pine BUY opens a SHORT, Pine SELL opens a LONG. Default false ⇒
+# no change on deploy. Pine is not involved and does not know.
+# CLOSE and BOOK are NOT inverted: they act on whatever side is actually held.
+# TP_PCT / SL_PCT are measured off the real position, so they need no change.
+# Pine's own tp_price / sl_price belong to the opposite trade (they would sit on
+# the wrong side), so they are not stored while reversal is on.
+# Switch it only while flat: a leg opened before the switch is on Pine's side.
+REVERSE_SIGNALS = os.environ.get("REVERSE_SIGNALS", "false").strip().lower() == "true"
+_reversed_count = 0   # signals inverted since boot
+
+
 def _fmt_px(x):
     return "off" if x is None else f"{float(x):.8f}"
 
@@ -2598,6 +2611,17 @@ def webhook():
         if not symbol:
             return jsonify({"status": "rejected", "reason": "missing symbol"}), 200
 
+        # ─── SIGNAL REVERSAL — see REVERSE_SIGNALS ────────────
+        if REVERSE_SIGNALS:
+            tp_price = sl_price = None
+            if alert_type in ("entry", "reverse"):
+                global _reversed_count
+                pine_action = action
+                action = "sell" if pine_action == "buy" else "buy"
+                _reversed_count += 1
+                log.info(f"🔃 REVERSED SIGNAL: {symbol} Pine {pine_action.upper()} → "
+                         f"taking {action.upper()}")
+
         # ─── LABELED GATE — reject unlabeled (resync/ghost) ENTRIES ─────────────
         # Entry-only Pine stamps every entry webhook with "labeled": "1" when the
         # chart entry LABEL drew on that bar, and "0" when it did not (the resync
@@ -3386,6 +3410,10 @@ def status():
             "cap": MAX_POSITIONS,
             "open": len(active_trades),
             "at_cap": (MAX_POSITIONS > 0 and len(active_trades) >= MAX_POSITIONS),
+        },
+        "reverse_signals": {
+            "enabled": REVERSE_SIGNALS,
+            "reversed_since_boot": _reversed_count,
         },
         "server_exits": {
             "enabled": SERVER_EXITS_ENABLED,
@@ -4722,6 +4750,8 @@ log.info(f"🏦 Exchange TP/SL (create_tpsl): {'ON' if EXCHANGE_TPSL_ENABLED and
 # entry handler). Log it so the build is confirmable from the boot line.
 log.info(f"🔄 Pine-flip on opposite entry: {'ON' if SERVER_EXITS_ENABLED else 'OFF'} "
          f"(close-current-open-new; gated on SERVER_EXITS_ENABLED)")
+
+log.info(f"🔃 Reverse signals: {'ON — Pine BUY opens SHORT, Pine SELL opens LONG' if REVERSE_SIGNALS else 'OFF'}")
 
 # Daily auto-flatten scheduler (self-gates on DAILY_FLATTEN_ENABLED).
 load_daily_flatten_state()
