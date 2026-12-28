@@ -754,6 +754,45 @@ REVERSE_SIGNALS = os.environ.get("REVERSE_SIGNALS", "false").strip().lower() == 
 _reversed_count = 0   # signals inverted since boot
 
 
+# ── PHANTOM CLEAR (B-ME_USDT, 2026-12-28) ───────────────────────────────────
+# CoinDCX accepted an entry (HTTP 200) but no position ever appeared. The tracker
+# kept it, and with MAX_POSITIONS=1 it blocked every entry for 10 hours: the only
+# automatic reconcile runs inside the profit-/loss-lock workers, both switched off.
+# The exit worker now drops a tracked symbol once EVERY successful positions read
+# for PHANTOM_CLEAR_SEC has shown it flat. Places NO orders. 0 = off.
+try:
+    PHANTOM_CLEAR_SEC = float(os.environ.get("PHANTOM_CLEAR_SEC", "60"))
+except ValueError:
+    PHANTOM_CLEAR_SEC = 60.0
+_phantom_first_miss = {}   # {symbol: (entry_time of that trade, first time seen flat)}
+_phantom_clears = 0
+
+
+def _clear_if_phantom(sym, on_exchange):
+    """Called once per exit poll, after _ladder_step, with a successful read."""
+    global _phantom_clears
+    with _trade_lock:
+        trade = active_trades.get(sym)
+        if on_exchange or not trade or PHANTOM_CLEAR_SEC <= 0:
+            _phantom_first_miss.pop(sym, None)
+            return
+        now, et = time.time(), trade.get("entry_time")
+        seen = _phantom_first_miss.get(sym)
+        if seen is None or seen[0] != et:      # first miss, or a newer trade
+            _phantom_first_miss[sym] = (et, now)
+            return
+        if now - seen[1] < PHANTOM_CLEAR_SEC:
+            return
+        active_trades.pop(sym, None)
+        _phantom_first_miss.pop(sym, None)
+        _save_active_trades()
+        _phantom_clears += 1
+        log.warning(f"👻 PHANTOM cleared: {sym} {str(trade.get('side', '?')).upper()} — no position "
+                    f"on CoinDCX for {now - seen[1]:.0f}s, slot freed (NO order placed)"
+                    + ("" if trade.get("avg_entry") else " — the entry order never became a position"))
+        log_trade_event(sym, trade.get("side", ""), "phantom", "CLEARED", "flat on CoinDCX")
+
+
 def _fmt_px(x):
     return "off" if x is None else f"{float(x):.8f}"
 
@@ -3415,6 +3454,10 @@ def status():
             "enabled": REVERSE_SIGNALS,
             "reversed_since_boot": _reversed_count,
         },
+        "phantom_clear": {
+            "after_sec": PHANTOM_CLEAR_SEC,
+            "cleared_since_boot": _phantom_clears,
+        },
         "server_exits": {
             "enabled": SERVER_EXITS_ENABLED,
             "phase": "full_ladder" if EXIT_MODE == "ladder" else "single_tp",
@@ -4687,6 +4730,10 @@ def server_exit_worker():
                     _ladder_step(sym, real.get(sym), marks.get(sym))
                 except Exception as e:
                     log.error(f"ladder step error for {sym}: {e}", exc_info=True)
+                try:
+                    _clear_if_phantom(sym, sym in real)
+                except Exception as e:
+                    log.error(f"phantom check error for {sym}: {e}", exc_info=True)
         except Exception as e:
             _server_exit_last_error = str(e)
             log.error(f"server_exit_worker error: {e}", exc_info=True)
