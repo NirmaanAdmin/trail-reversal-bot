@@ -793,6 +793,95 @@ def _clear_if_phantom(sym, on_exchange):
         log_trade_event(sym, trade.get("side", ""), "phantom", "CLEARED", "flat on CoinDCX")
 
 
+# ── GOVERNOR (2026-12-30) — max entries per symbol per rolling window ────────
+# Once a symbol has opened GOVERNOR_MAX_ENTRIES trades inside the last
+# GOVERNOR_WINDOW_HOURS, further ENTRIES on that symbol are refused until the
+# oldest one leaves the window. Each symbol has its own count; others trade on.
+#   • Counts trades the server really opened (entry, flip, reverse), either side.
+#     Skipped / rejected signals do not use a slot.
+#   • CLOSE and BOOK are never blocked. A flip while full still closes the old
+#     trade (the signal turned against it) and then stays flat.
+# Persists to GOVERNOR_FILE, so a redeploy does not hand out fresh slots.
+# GOVERNOR_ENABLED=false or GOVERNOR_MAX_ENTRIES=0 turns it off.
+def _gov_env(name, default, cast):
+    try:
+        v = cast(os.environ.get(name, "").strip() or default)
+        return v if v >= 0 else default
+    except ValueError:
+        logging.getLogger("bot").error(f"❌ {name} is not a number — using {default}")
+        return default
+
+GOVERNOR_ENABLED      = os.environ.get("GOVERNOR_ENABLED", "true").strip().lower() != "false"
+GOVERNOR_MAX_ENTRIES  = _gov_env("GOVERNOR_MAX_ENTRIES", 3, int)
+GOVERNOR_WINDOW_HOURS = _gov_env("GOVERNOR_WINDOW_HOURS", 24.0, float)
+GOVERNOR_FILE         = os.environ.get("GOVERNOR_FILE", "/app/data/governor_state.json")
+_gov_entries = {}   # {symbol: [unix time of each entry inside the window]}
+_gov_blocked = 0    # entries refused since boot
+
+
+def _gov_on():
+    return GOVERNOR_ENABLED and GOVERNOR_MAX_ENTRIES > 0 and GOVERNOR_WINDOW_HOURS > 0
+
+
+def _gov_recent(symbol):
+    cutoff = time.time() - GOVERNOR_WINDOW_HOURS * 3600.0
+    return [t for t in _gov_entries.get(symbol, []) if t > cutoff]
+
+
+def _gov_save():
+    try:
+        os.makedirs(os.path.dirname(GOVERNOR_FILE), exist_ok=True)
+        tmp = f"{GOVERNOR_FILE}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(_gov_entries, f)
+        os.replace(tmp, GOVERNOR_FILE)
+    except Exception as e:
+        log.warning(f"⚠️ Failed to persist governor state: {e}")
+
+
+def load_governor_state():
+    try:
+        with open(GOVERNOR_FILE) as f:
+            data = json.load(f)
+        for sym, times in data.items():
+            _gov_entries[sym] = [float(t) for t in times]
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning(f"⚠️ Governor file unreadable ({e}) — counts start at 0")
+
+
+def _gov_next_slot_sec(symbol):
+    """Seconds until this symbol may enter again (0 = now)."""
+    recent = _gov_recent(symbol)
+    if not _gov_on() or len(recent) < GOVERNOR_MAX_ENTRIES:
+        return 0
+    return max(1, int(sorted(recent)[-GOVERNOR_MAX_ENTRIES] + GOVERNOR_WINDOW_HOURS * 3600.0 - time.time()))
+
+
+def governor_record(symbol):
+    """Count one opened trade. Counted even while off, so switching it on is accurate."""
+    _gov_entries[symbol] = _gov_recent(symbol) + [time.time()]
+    for sym in [k for k in _gov_entries if not _gov_recent(k)]:
+        _gov_entries.pop(sym, None)
+    _gov_save()
+
+
+def governor_block(symbol, action, alert_type):
+    """Reason string if this symbol is out of entries, else None."""
+    global _gov_blocked
+    wait = _gov_next_slot_sec(symbol)
+    if not wait:
+        return None
+    _gov_blocked += 1
+    why = (f"governor: {symbol} already entered {len(_gov_recent(symbol))}x in "
+           f"{GOVERNOR_WINDOW_HOURS:g}h (max {GOVERNOR_MAX_ENTRIES})")
+    log.info(f"🚦 GOVERNOR: rejecting {alert_type} {action.upper()} — {why}, "
+             f"next slot in {wait // 3600}h {wait % 3600 // 60}m")
+    log_trade_event(symbol, action, alert_type, "GOVERNOR", why)
+    return why
+
+
 def _fmt_px(x):
     return "off" if x is None else f"{float(x):.8f}"
 
@@ -2976,6 +3065,13 @@ def webhook():
                                         "reason": f"flip close on {symbol} did not settle within 4s"}), 200
                     # flat True (verified) or None (API blip after ≥4s polling) → proceed.
 
+                    # GOVERNOR — the old leg is closed (closes are never blocked);
+                    # a symbol out of entries stays flat instead of reopening.
+                    gov_why = governor_block(symbol, action, "flip_entry")
+                    if gov_why:
+                        return jsonify({"status": "closed", "from": flip_prev_side,
+                                        "reason": f"{gov_why} — old trade closed, staying flat"}), 200
+
                     # Reopen in the new direction. Sizes/tracks like a fresh entry;
                     # ladder arms on its next poll. No margin gate (see above).
                     quantity = calc_quantity(coin_price, leverage, symbol=symbol)
@@ -3001,12 +3097,18 @@ def webhook():
                     set_active_trade(symbol, action, filled_qty, coin_price, order_id,
                                      tp_price=tp_price, sl_price=sl_price,
                                      leverage=leverage, margin_ccy=margin_ccy)
+                    governor_record(symbol)
                     log_trade_event(symbol, action, "flip_entry", "FILLED",
                                     f"{flip_prev_side}→{action} TP={tp_price} SL={sl_price}")
                     if sl_price:
                         place_native_sl(symbol, action, filled_qty, sl_price, leverage, margin_ccy)
                     return jsonify({"status": "flipped", "from": flip_prev_side,
                                     "to": action, "order": result}), 200
+
+                # ─── GOVERNOR — max entries per symbol per window ─────
+                gov_why = governor_block(symbol, action, "entry")
+                if gov_why:
+                    return jsonify({"status": "rejected", "reason": gov_why}), 200
 
                 # ─── POSITION CAP — hard ceiling on concurrent symbols ───
                 # A fresh entry on a NEW symbol is rejected once the bot already
@@ -3062,6 +3164,7 @@ def webhook():
                 set_active_trade(symbol, action, filled_qty, coin_price, order_id,
                                  tp_price=tp_price, sl_price=sl_price,
                                  leverage=leverage, margin_ccy=margin_ccy)
+                governor_record(symbol)
                 _avail_inr_cache["ts"] = 0.0  # margin just changed — force re-check on next entry
                 log_trade_event(symbol, action, "entry", "FILLED", f"TP={tp_price} SL={sl_price}")
 
@@ -3292,6 +3395,12 @@ def webhook():
                     # On None we've already waited up to 4s polling — strictly
                     # more conservative than the old blind 1s sleep — so proceed.
 
+                # GOVERNOR — same rule as a flip: closed, not reopened.
+                gov_why = governor_block(symbol, action, "reverse_entry")
+                if gov_why:
+                    return jsonify({"status": "closed",
+                                    "reason": f"{gov_why} — old trade closed, staying flat"}), 200
+
                 quantity = calc_quantity(coin_price, leverage, symbol=symbol)
                 if quantity <= 0:
                     log.error(f"❌ REJECT reverse entry: {symbol} — qty=0")
@@ -3314,6 +3423,7 @@ def webhook():
                 set_active_trade(symbol, action, filled_qty, coin_price, order_id,
                                  tp_price=tp_price, sl_price=sl_price,
                                  leverage=leverage, margin_ccy=margin_ccy)
+                governor_record(symbol)
                 log_trade_event(symbol, action, "reverse_entry", "FILLED", f"TP={tp_price} SL={sl_price}")
 
                 if sl_price:
@@ -3454,6 +3564,16 @@ def status():
             "enabled": REVERSE_SIGNALS,
             "reversed_since_boot": _reversed_count,
         },
+        "governor": {
+            "enabled": _gov_on(),
+            "max_entries": GOVERNOR_MAX_ENTRIES,
+            "window_hours": GOVERNOR_WINDOW_HOURS,
+            "blocked_since_boot": _gov_blocked,
+            "symbols": {
+                s_: {"entries": len(_gov_recent(s_)), "next_slot_sec": _gov_next_slot_sec(s_)}
+                for s_ in list(_gov_entries) if _gov_recent(s_)
+            },
+        },
         "phantom_clear": {
             "after_sec": PHANTOM_CLEAR_SEC,
             "cleared_since_boot": _phantom_clears,
@@ -3584,6 +3704,22 @@ def status():
         },
         "time": datetime.now().isoformat()
     })
+
+@app.route("/governor/reset", methods=["POST", "GET"])
+def governor_reset():
+    """Give a symbol its entries back. ?symbol=B-X_USDT for one, no symbol = all.
+    Requires the secret. Places no orders."""
+    if not _secret_ok(_request_secret()):
+        return jsonify({"error": "unauthorized"}), 401
+    symbol = request.args.get("symbol")
+    with _trade_lock:
+        cleared = [s_ for s_ in list(_gov_entries) if not symbol or s_ == symbol]
+        for s_ in cleared:
+            _gov_entries.pop(s_, None)
+        _gov_save()
+    log.info(f"🚦 GOVERNOR reset: {cleared}")
+    return jsonify({"status": "ok", "cleared": cleared}), 200
+
 
 @app.route("/profit-lock/check", methods=["GET"])
 def profit_lock_check():
@@ -4798,6 +4934,9 @@ log.info(f"🏦 Exchange TP/SL (create_tpsl): {'ON' if EXCHANGE_TPSL_ENABLED and
 log.info(f"🔄 Pine-flip on opposite entry: {'ON' if SERVER_EXITS_ENABLED else 'OFF'} "
          f"(close-current-open-new; gated on SERVER_EXITS_ENABLED)")
 
+load_governor_state()
+log.info("🚦 Governor: " + (f"ON — max {GOVERNOR_MAX_ENTRIES} entries per symbol per {GOVERNOR_WINDOW_HOURS:g}h"
+                            if _gov_on() else "OFF"))
 log.info(f"🔃 Reverse signals: {'ON — Pine BUY opens SHORT, Pine SELL opens LONG' if REVERSE_SIGNALS else 'OFF'}")
 
 # Daily auto-flatten scheduler (self-gates on DAILY_FLATTEN_ENABLED).
